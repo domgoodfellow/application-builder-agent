@@ -1,4 +1,4 @@
-"""API client utilities"""
+// API client utilities
 import { Project, FileInfo } from "@/types";
 
 const API_BASE = "http://localhost:8000";
