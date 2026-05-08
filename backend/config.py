@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     OLLAMA_CLOUD_API_URL: str = "https://api.ollama.ai"
     OLLAMA_API_KEY: str = ""  # Required for cloud provider
-    OLLAMA_DEFAULT_MODEL: str = "mistral"
+    OLLAMA_DEFAULT_MODEL: str = "deepseek-v4-flash:cloud"
     
     # Agent
     AGENT_CONTEXT_SIZE: int = 4096

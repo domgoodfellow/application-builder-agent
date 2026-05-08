@@ -1,5 +1,3 @@
-// TypeScript types for the application
-
 export interface Project {
   id: string;
   name: string;
@@ -15,21 +13,36 @@ export interface FileInfo {
   size?: number;
 }
 
-export interface ChatMessage {
-  role: "user" | "assistant";
-  content: string;
-  timestamp: number;
-}
-
-export interface ToolCall {
-  tool: string;
-  args: Record<string, unknown>;
-}
+export type AgentMode = "generate" | "chat" | "debug";
+export type OllamaProvider = "local" | "cloud";
 
 export interface AgentConfig {
   model: string;
   temperature: number;
-  mode: "generate" | "chat" | "debug";
-  provider: "local" | "cloud";
+  mode: AgentMode;
+  provider: OllamaProvider;
   apiKey?: string;
+}
+
+export interface OllamaModelInfo {
+  id: string;
+  name: string;
+  display_name: string;
+  provider: OllamaProvider;
+  size?: number;
+  size_label?: string;
+  parameter_size?: string;
+  quantization_level?: string;
+  modified_at?: string;
+}
+
+export interface OllamaProviderCatalog {
+  available: boolean;
+  models: OllamaModelInfo[];
+  error?: string;
+}
+
+export interface OllamaModelCatalog {
+  local: OllamaProviderCatalog;
+  cloud: OllamaProviderCatalog;
 }

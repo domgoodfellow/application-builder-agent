@@ -1,9 +1,10 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
-import { ChatMessage, AgentConfig } from "@/types";
-import { getWebSocketUrl } from "@/lib/api";
-import { SendIcon, LoaderIcon } from "lucide-react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { LoaderIcon, SendIcon } from "lucide-react";
+import { ChatBlockRenderer } from "@/components/ai/ChatBlockRenderer";
+import type { AgentEvent, ConversationMessage } from "@/components/ai/types";
+import type { AgentConfig } from "@/types";
 
 interface ChatPanelProps {
   projectId: string;
@@ -11,204 +12,321 @@ interface ChatPanelProps {
   config: AgentConfig;
 }
 
-export default function ChatPanel({ projectId, selectedFile, config }: ChatPanelProps) {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+function uid(prefix: string) {
+  return `${prefix}-${crypto.randomUUID()}`;
+}
+
+function appendToLastBlock(
+  blocks: ConversationMessage["blocks"],
+  type: "markdown" | "reasoning",
+  content: string
+) {
+  const last = blocks[blocks.length - 1];
+
+  if (last?.type === type) {
+    return [
+      ...blocks.slice(0, -1),
+      {
+        ...last,
+        content: last.content + content,
+      },
+    ];
+  }
+
+  return [
+    ...blocks,
+    {
+      id: uid(type),
+      type,
+      content,
+      collapsed: type === "reasoning",
+    },
+  ];
+}
+
+export default function ChatPanel({
+  projectId,
+  selectedFile,
+  config,
+}: ChatPanelProps) {
+  const [messages, setMessages] = useState<ConversationMessage[]>([
+    {
+      id: uid("message"),
+      role: "assistant",
+      blocks: [
+        {
+          id: uid("markdown"),
+          type: "markdown",
+          content:
+            "Ask the builder to inspect files, explain a component, or generate code for the current project.",
+        },
+      ],
+    },
+  ]);
   const [inputValue, setInputValue] = useState("");
   const [loading, setLoading] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
-    scrollToBottom();
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  function scrollToBottom() {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }
-
-  function connectWebSocket() {
-    const wsUrl = getWebSocketUrl(projectId);
-    wsRef.current = new WebSocket(wsUrl);
-
-    wsRef.current.onopen = () => {
-      console.log("WebSocket connected");
-    };
-
-    wsRef.current.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-        
-        if (data.type === "text" && data.content) {
-          setMessages((prev) => {
-            const lastMessage = prev[prev.length - 1];
-            if (lastMessage?.role === "assistant" && !lastMessage.content.endsWith("✓")) {
-              return [
-                ...prev.slice(0, -1),
-                {
-                  ...lastMessage,
-                  content: lastMessage.content + data.content,
-                },
-              ];
-            }
-            return prev;
-          });
-        } else if (data.type === "tools") {
-          setMessages((prev) => [
-            ...prev,
-            {
-              role: "assistant",
-              content: `🔧 Tool calls: ${JSON.stringify(data.calls, null, 2)}`,
-              timestamp: Date.now(),
-            },
-          ]);
-        } else if (data.error) {
-          setMessages((prev) => [
-            ...prev,
-            {
-              role: "assistant",
-              content: `Error: ${data.error}`,
-              timestamp: Date.now(),
-            },
-          ]);
-        }
-      } catch (e) {
-        console.error("Failed to parse message:", e);
-      }
-    };
-
-    wsRef.current.onerror = (error) => {
-      console.error("WebSocket error:", error);
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content: "Connection error. Make sure the backend is running.",
-          timestamp: Date.now(),
-        },
-      ]);
-      setLoading(false);
-    };
-
-    wsRef.current.onclose = () => {
-      console.log("WebSocket disconnected");
-    };
-  }
-
-  useEffect(() => {
-    connectWebSocket();
-    return () => {
-      wsRef.current?.close();
-    };
-  }, [projectId]);
-
-  function handleSendMessage() {
-    if (!inputValue.trim() || loading || !wsRef.current) return;
-
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
     const userMessage = inputValue.trim();
+    if (!userMessage || loading) {
+      return;
+    }
+
     setInputValue("");
     setLoading(true);
 
-    const messageWithContext = selectedFile
-      ? `[File: ${selectedFile}]\n\n${userMessage}`
-      : userMessage;
-
-    setMessages((prev) => [
-      ...prev,
+    const nextMessages = [
+      ...messages,
       {
-        role: "user",
-        content: messageWithContext,
-        timestamp: Date.now(),
+        id: uid("message"),
+        role: "user" as const,
+        blocks: [
+          {
+            id: uid("markdown"),
+            type: "markdown" as const,
+            content: userMessage,
+          },
+        ],
       },
-    ]);
+      {
+        id: uid("message"),
+        role: "assistant" as const,
+        blocks: [],
+      },
+    ];
 
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(
-        JSON.stringify({
-          message: messageWithContext,
+    setMessages(nextMessages);
+
+    try {
+      const response = await fetch("/api/agent", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          project_id: projectId,
+          message: userMessage,
+          selected_file: selectedFile,
           model: config.model,
           temperature: config.temperature,
           provider: config.provider,
           api_key: config.apiKey,
-        })
-      );
+          mode: config.mode,
+        }),
+      });
 
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content: "...",
-          timestamp: Date.now(),
-        },
-      ]);
-    }
+      if (!response.ok || !response.body) {
+        const errorText = await response.text();
+        throw new Error(errorText || "Agent request failed.");
+      }
 
-    setTimeout(() => {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) {
+            continue;
+          }
+
+          const streamEvent = JSON.parse(trimmed) as AgentEvent;
+
+          setMessages((currentMessages) => {
+            const currentAssistant = currentMessages[currentMessages.length - 1];
+            if (!currentAssistant || currentAssistant.role !== "assistant") {
+              return currentMessages;
+            }
+
+            let blocks = currentAssistant.blocks;
+
+            if (streamEvent.type === "assistant_delta") {
+              blocks = appendToLastBlock(blocks, "markdown", streamEvent.text);
+            }
+
+            if (streamEvent.type === "reasoning_delta") {
+              blocks = appendToLastBlock(blocks, "reasoning", streamEvent.text);
+            }
+
+            if (streamEvent.type === "tool_call") {
+              blocks = [
+                ...blocks,
+                {
+                  id: uid("tool-call"),
+                  type: "tool_call",
+                  name: streamEvent.name,
+                  arguments: streamEvent.arguments,
+                },
+              ];
+            }
+
+            if (streamEvent.type === "tool_result") {
+              blocks = [
+                ...blocks,
+                {
+                  id: uid("tool-result"),
+                  type: "tool_result",
+                  name: streamEvent.name,
+                  result: streamEvent.result,
+                },
+              ];
+            }
+
+            if (streamEvent.type === "code_block") {
+              blocks = [
+                ...blocks,
+                {
+                  id: uid("code"),
+                  type: "code",
+                  language: streamEvent.language,
+                  code: streamEvent.code,
+                },
+              ];
+            }
+
+            if (streamEvent.type === "artifact") {
+              blocks = [
+                ...blocks,
+                {
+                  id: uid("artifact"),
+                  type: "artifact",
+                  title: streamEvent.title,
+                  artifactType: streamEvent.artifactType,
+                  data: streamEvent.data,
+                },
+              ];
+            }
+
+            if (streamEvent.type === "error") {
+              blocks = [
+                ...blocks,
+                {
+                  id: uid("markdown"),
+                  type: "markdown",
+                  content: `Error: ${streamEvent.message}`,
+                },
+              ];
+            }
+
+            return [
+              ...currentMessages.slice(0, -1),
+              {
+                ...currentAssistant,
+                blocks,
+              },
+            ];
+          });
+        }
+      }
+    } catch (error) {
+      setMessages((currentMessages) => {
+        const currentAssistant = currentMessages[currentMessages.length - 1];
+        if (!currentAssistant || currentAssistant.role !== "assistant") {
+          return currentMessages;
+        }
+
+        return [
+          ...currentMessages.slice(0, -1),
+          {
+            ...currentAssistant,
+            blocks: [
+              ...currentAssistant.blocks,
+              {
+                id: uid("markdown"),
+                type: "markdown",
+                content:
+                  error instanceof Error
+                    ? `Error: ${error.message}`
+                    : "Error: Something went wrong.",
+              },
+            ],
+          },
+        ];
+      });
+    } finally {
       setLoading(false);
-    }, 2000);
+    }
   }
 
   return (
-    <div className="flex flex-col h-full bg-slate-900">
-      {/* Messages */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+    <div className="flex h-full flex-col">
+      <div className="flex-1 space-y-4 overflow-auto pr-1">
         {messages.length === 0 ? (
-          <div className="flex items-center justify-center h-full text-slate-500">
+          <div className="flex h-full items-center justify-center text-slate-500">
             <div className="text-center">
-              <p className="text-lg font-semibold mb-2">Start building!</p>
-              <p className="text-sm">Describe what you want to create or ask for help.</p>
+              <p className="mb-2 text-lg font-semibold">Start building</p>
+              <p className="text-sm">Describe what you want to create or improve.</p>
             </div>
           </div>
         ) : (
-          messages.map((msg, idx) => (
+          messages.map((message) => (
             <div
-              key={idx}
-              className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
+              key={message.id}
+              className={[
+                "space-y-3 rounded-3xl px-4 py-3 text-sm leading-6",
+                message.role === "user"
+                  ? "ml-8 bg-cyan-400 text-slate-950"
+                  : "mr-8 border border-white/10 bg-slate-950/60 text-slate-200",
+              ].join(" ")}
             >
-              <div
-                className={`max-w-xs lg:max-w-md px-4 py-2 rounded-lg ${
-                  msg.role === "user"
-                    ? "bg-blue-600 text-white"
-                    : "bg-slate-800 text-slate-200 border border-slate-700"
-                }`}
-              >
-                <p className="text-sm whitespace-pre-wrap">{msg.content}</p>
-              </div>
+              {message.blocks.length === 0 ? (
+                <div className="text-slate-400">Working...</div>
+              ) : (
+                message.blocks.map((block) => (
+                  <ChatBlockRenderer key={block.id} block={block} />
+                ))
+              )}
             </div>
           ))
         )}
         <div ref={messagesEndRef} />
       </div>
 
-      {/* Input */}
-      <div className="border-t border-slate-700 bg-slate-800 p-4">
+      <form onSubmit={handleSubmit} className="mt-4 space-y-3">
+        {selectedFile ? (
+          <div className="rounded-2xl border border-cyan-400/20 bg-cyan-400/5 px-3 py-2 text-xs text-cyan-100">
+            Active file context: <span className="font-mono">{selectedFile}</span>
+          </div>
+        ) : null}
+
         <div className="flex gap-2">
           <input
             type="text"
             value={inputValue}
             onChange={(e) => setInputValue(e.target.value)}
-            onKeyPress={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                handleSendMessage();
-              }
-            }}
-            placeholder="Type your request... (Shift+Enter for new line)"
+            placeholder="Ask the agent to inspect, explain, or generate changes..."
             disabled={loading}
-            className="flex-1 px-3 py-2 bg-slate-700 border border-slate-600 rounded text-white placeholder-slate-400 focus:outline-none focus:border-blue-500 disabled:opacity-50"
+            className="min-w-0 flex-1 rounded-2xl border border-white/10 bg-slate-950 px-3 py-2 text-sm text-white outline-none placeholder:text-slate-500 focus:border-cyan-300/40 disabled:opacity-50"
           />
           <button
-            onClick={handleSendMessage}
+            type="submit"
             disabled={loading || !inputValue.trim()}
-            className="p-2 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-600 text-white rounded transition"
+            className="rounded-2xl bg-cyan-400 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-cyan-300 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {loading ? (
-              <LoaderIcon className="w-5 h-5 animate-spin" />
+              <LoaderIcon className="h-5 w-5 animate-spin" />
             ) : (
-              <SendIcon className="w-5 h-5" />
+              <SendIcon className="h-5 w-5" />
             )}
           </button>
         </div>
-      </div>
+      </form>
     </div>
   );
 }

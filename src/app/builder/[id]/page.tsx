@@ -1,17 +1,48 @@
 "use client";
 
-import { use, useState, useEffect } from "react";
+import { use, useDeferredValue, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { getProject, exportProject } from "@/lib/api";
-import { Project, AgentConfig } from "@/types";
+import { ArrowLeftIcon, DownloadIcon, SettingsIcon } from "lucide-react";
 import ChatPanel from "@/components/ChatPanel";
 import FileTree from "@/components/FileTree";
 import PreviewPanel from "@/components/PreviewPanel";
 import SettingsMenu from "@/components/SettingsMenu";
-import { DownloadIcon, ArrowLeftIcon, SettingsIcon } from "lucide-react";
+import { AppShell } from "@/components/shell/AppShell";
+import { Sidebar } from "@/components/shell/Sidebar";
+import { Topbar } from "@/components/shell/Topbar";
+import { Panel } from "@/components/ui/Panel";
+import { exportProject, getProject, listOllamaModels } from "@/lib/api";
+import { AgentConfig, OllamaModelCatalog, OllamaModelInfo, OllamaProvider, Project } from "@/types";
 
 interface PageProps {
   params: Promise<{ id: string }>;
+}
+
+function getProviderModels(
+  catalog: OllamaModelCatalog | null,
+  provider: OllamaProvider
+): OllamaModelInfo[] {
+  return catalog?.[provider].models ?? [];
+}
+
+function syncConfigWithCatalog(
+  current: AgentConfig,
+  catalog: OllamaModelCatalog | null
+): AgentConfig {
+  const providerModels = getProviderModels(catalog, current.provider);
+
+  if (providerModels.length === 0) {
+    return current;
+  }
+
+  if (providerModels.some((model) => model.name === current.model)) {
+    return current;
+  }
+
+  return {
+    ...current,
+    model: providerModels[0].name,
+  };
 }
 
 export default function BuilderPage({ params }: PageProps) {
@@ -27,21 +58,68 @@ export default function BuilderPage({ params }: PageProps) {
     apiKey: "",
   });
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
+  const [modelCatalog, setModelCatalog] = useState<OllamaModelCatalog | null>(null);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const deferredApiKey = useDeferredValue(config.apiKey?.trim() ?? "");
+  const modelsRequestRef = useRef(0);
 
   useEffect(() => {
+    async function loadProject() {
+      try {
+        const data = await getProject(projectId);
+        setProject(data);
+      } catch (error) {
+        console.error("Failed to load project:", error);
+      } finally {
+        setLoading(false);
+      }
+    }
+
     loadProject();
   }, [projectId]);
 
-  async function loadProject() {
+  async function loadModelCatalog(apiKey?: string) {
+    const requestId = modelsRequestRef.current + 1;
+    modelsRequestRef.current = requestId;
+    setModelsLoading(true);
+    setModelsError(null);
+
     try {
-      const data = await getProject(projectId);
-      setProject(data);
+      const nextCatalog = await listOllamaModels(apiKey);
+
+      if (modelsRequestRef.current !== requestId) {
+        return;
+      }
+
+      setModelCatalog(nextCatalog);
+      setConfig((current) => syncConfigWithCatalog(current, nextCatalog));
     } catch (error) {
-      console.error("Failed to load project:", error);
+      if (modelsRequestRef.current !== requestId) {
+        return;
+      }
+
+      setModelsError(
+        error instanceof Error ? error.message : "Failed to load Ollama models."
+      );
     } finally {
-      setLoading(false);
+      if (modelsRequestRef.current === requestId) {
+        setModelsLoading(false);
+      }
     }
   }
+
+  function handleConfigChange(nextConfig: AgentConfig) {
+    setConfig(syncConfigWithCatalog(nextConfig, modelCatalog));
+  }
+
+  useEffect(() => {
+    const timeoutId = window.setTimeout(() => {
+      void loadModelCatalog(deferredApiKey || undefined);
+    }, 0);
+
+    return () => window.clearTimeout(timeoutId);
+  }, [deferredApiKey]);
 
   async function handleExport() {
     try {
@@ -53,93 +131,151 @@ export default function BuilderPage({ params }: PageProps) {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center h-screen bg-slate-900">
-        <div className="text-slate-300">Loading project...</div>
+      <div className="flex h-screen items-center justify-center bg-slate-950 text-slate-300">
+        <div>Loading project...</div>
       </div>
     );
   }
 
   if (!project) {
     return (
-      <div className="flex items-center justify-center h-screen bg-slate-900">
-        <div className="text-slate-300">Project not found</div>
+      <div className="flex h-screen items-center justify-center bg-slate-950 text-slate-300">
+        <div>Project not found</div>
       </div>
     );
   }
 
   return (
-    <div className="flex flex-col h-screen bg-slate-900">
-      {/* Header */}
-      <div className="border-b border-slate-700 bg-slate-800 px-4 py-3 flex justify-between items-center">
-        <div className="flex items-center gap-4">
-          <Link href="/">
-            <ArrowLeftIcon className="w-5 h-5 text-slate-400 hover:text-white cursor-pointer" />
-          </Link>
-          <div>
-            <h1 className="text-lg font-semibold text-white">{project.name}</h1>
-            <p className="text-xs text-slate-500">{projectId}</p>
-          </div>
-        </div>
-        <div className="flex gap-2">
-          <button
-            onClick={() => setShowSettings(!showSettings)}
-            className="p-2 hover:bg-slate-700 rounded transition text-slate-400 hover:text-white"
-            title="Settings"
-          >
-            <SettingsIcon className="w-5 h-5" />
-          </button>
-          <button
-            onClick={handleExport}
-            className="p-2 hover:bg-slate-700 rounded transition text-slate-400 hover:text-white"
-            title="Export as ZIP"
-          >
-            <DownloadIcon className="w-5 h-5" />
-          </button>
-        </div>
-      </div>
-
-      {/* Settings Menu */}
-      {showSettings && (
-        <SettingsMenu config={config} onConfigChange={setConfig} />
-      )}
-
-      {/* Main Content */}
-      <div className="flex flex-1 overflow-hidden">
-        {/* Left Sidebar - File Tree */}
-        <div className="w-64 border-r border-slate-700 bg-slate-800 overflow-y-auto">
-          <FileTree 
-            projectId={projectId}
-            selectedFile={selectedFile}
-            onSelectFile={setSelectedFile}
-          />
-        </div>
-
-        {/* Center - Chat and Selected File */}
-        <div className="flex-1 flex flex-col">
-          {selectedFile && (
-            <div className="border-b border-slate-700 bg-slate-800 px-4 py-2">
-              <p className="text-sm text-slate-400">
-                Editing: <span className="text-white font-mono">{selectedFile}</span>
-              </p>
+    <AppShell
+      sidebar={
+        <Sidebar
+          title="Builder Merge"
+          subtitle={`Working inside project ${project.name}. File operations stay scoped to this project directory.`}
+          sections={[
+            {
+              title: "Navigate",
+              items: [
+                {
+                  href: "/",
+                  label: "Projects",
+                  description: "Return to the project index.",
+                  active: false,
+                },
+                {
+                  href: `/builder/${projectId}`,
+                  label: "Active builder",
+                  description: "Chat, inspect files, and preview the current project.",
+                  active: true,
+                },
+              ],
+            },
+            {
+              title: "Current context",
+              items: [
+                {
+                  href: `/builder/${projectId}`,
+                  label: selectedFile || "No file selected",
+                  description: selectedFile
+                    ? "The selected file is passed into the agent request context."
+                    : "Select a file to preview it and give the agent file-specific context.",
+                  active: false,
+                },
+              ],
+            },
+          ]}
+          footer={
+            <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-4">
+              <div className="text-sm font-medium text-white">Project ID</div>
+              <p className="mt-1 break-all font-mono text-xs text-slate-400">{projectId}</p>
             </div>
-          )}
-          <div className="flex-1 overflow-hidden">
-            <ChatPanel 
+          }
+        />
+      }
+      header={
+        <Topbar
+          eyebrow="Builder Workspace"
+          title={project.name}
+          description={
+            selectedFile
+              ? `Selected file: ${selectedFile}`
+              : "Choose a file from the tree, preview its contents, and ask the agent to make targeted updates."
+          }
+          actions={
+            <>
+              <Link
+                href="/"
+                className="inline-flex items-center gap-2 rounded-2xl border border-white/10 bg-white/[0.04] px-4 py-2 text-sm text-slate-200 transition hover:bg-white/[0.08]"
+              >
+                <ArrowLeftIcon className="h-4 w-4" />
+                Projects
+              </Link>
+              <button
+                type="button"
+                onClick={() => setShowSettings((value) => !value)}
+                className="inline-flex items-center gap-2 rounded-2xl border border-white/10 bg-white/[0.04] px-4 py-2 text-sm text-slate-200 transition hover:bg-white/[0.08]"
+              >
+                <SettingsIcon className="h-4 w-4" />
+                {showSettings ? "Hide settings" : "Show settings"}
+              </button>
+              <button
+                type="button"
+                onClick={handleExport}
+                className="inline-flex items-center gap-2 rounded-2xl bg-cyan-400 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-cyan-300"
+              >
+                <DownloadIcon className="h-4 w-4" />
+                Export ZIP
+              </button>
+            </>
+          }
+        />
+      }
+    >
+      <div className="space-y-6">
+        {showSettings ? (
+          <SettingsMenu
+            config={config}
+            onConfigChange={handleConfigChange}
+            modelCatalog={modelCatalog}
+            modelsLoading={modelsLoading}
+            modelsError={modelsError}
+            onRefreshModels={() => void loadModelCatalog(config.apiKey?.trim() || undefined)}
+          />
+        ) : null}
+
+        <div className="grid gap-6 xl:grid-cols-[280px_minmax(0,1fr)_420px]">
+          <Panel
+            title="Project files"
+            description="Browse the sandboxed project tree. Expanding folders loads nested contents from the backend."
+            className="min-h-[720px]"
+          >
+            <FileTree
+              projectId={projectId}
+              selectedFile={selectedFile}
+              onSelectFile={setSelectedFile}
+            />
+          </Panel>
+
+          <Panel
+            title="Builder agent"
+            description="Structured stream responses show agent status, tool calls, tool results, and extracted code blocks."
+            className="min-h-[720px]"
+          >
+            <ChatPanel
               projectId={projectId}
               selectedFile={selectedFile}
               config={config}
             />
-          </div>
-        </div>
+          </Panel>
 
-        {/* Right Sidebar - Preview */}
-        <div className="w-96 border-l border-slate-700 bg-slate-800 flex flex-col">
-          <div className="border-b border-slate-700 px-4 py-3">
-            <h3 className="text-sm font-semibold text-white">Preview</h3>
-          </div>
-          <PreviewPanel projectId={projectId} selectedFile={selectedFile} />
+          <Panel
+            title="File preview"
+            description="Read the selected file inside the same project boundary used by the agent."
+            className="min-h-[720px] overflow-hidden p-0"
+          >
+            <PreviewPanel projectId={projectId} selectedFile={selectedFile} />
+          </Panel>
         </div>
       </div>
-    </div>
+    </AppShell>
   );
 }

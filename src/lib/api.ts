@@ -1,9 +1,12 @@
-// API client utilities
-import { Project, FileInfo } from "@/types";
+import { FileInfo, OllamaModelCatalog, Project } from "@/types";
 
-const API_BASE = "http://localhost:8000";
+const API_BASE =
+  process.env.NEXT_PUBLIC_BACKEND_BASE_URL || "http://localhost:8000";
 
-export async function createProject(name: string, description?: string): Promise<Project> {
+export async function createProject(
+  name: string,
+  description?: string
+): Promise<Project> {
   const response = await fetch(`${API_BASE}/api/projects`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -26,7 +29,10 @@ export async function getProject(projectId: string): Promise<Project> {
   return response.json();
 }
 
-export async function listProjectFiles(projectId: string, path: string = "."): Promise<FileInfo[]> {
+export async function listProjectFiles(
+  projectId: string,
+  path = "."
+): Promise<FileInfo[]> {
   const response = await fetch(`${API_BASE}/api/projects/${projectId}/files/list`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -37,7 +43,10 @@ export async function listProjectFiles(projectId: string, path: string = "."): P
   return data.files || [];
 }
 
-export async function readProjectFile(projectId: string, path: string): Promise<string> {
+export async function readProjectFile(
+  projectId: string,
+  path: string
+): Promise<string> {
   const response = await fetch(`${API_BASE}/api/projects/${projectId}/files/read`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -48,7 +57,11 @@ export async function readProjectFile(projectId: string, path: string): Promise<
   return data.content;
 }
 
-export async function writeProjectFile(projectId: string, path: string, content: string): Promise<void> {
+export async function writeProjectFile(
+  projectId: string,
+  path: string,
+  content: string
+): Promise<void> {
   const response = await fetch(`${API_BASE}/api/projects/${projectId}/files/write`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -71,21 +84,33 @@ export async function patchProjectFile(
   if (!response.ok) throw new Error("Failed to patch file");
 }
 
-export function getWebSocketUrl(projectId: string): string {
-  return `ws://localhost:8000/ws/chat/${projectId}`;
-}
-
 export async function exportProject(projectId: string): Promise<void> {
   const response = await fetch(`${API_BASE}/api/projects/${projectId}/export`);
   if (!response.ok) throw new Error("Failed to export project");
-  
+
   const blob = await response.blob();
   const url = window.URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `${projectId}.zip`;
-  document.body.appendChild(a);
-  a.click();
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `${projectId}.zip`;
+  document.body.appendChild(anchor);
+  anchor.click();
   window.URL.revokeObjectURL(url);
-  document.body.removeChild(a);
+  document.body.removeChild(anchor);
+}
+
+export async function listOllamaModels(
+  apiKey?: string
+): Promise<OllamaModelCatalog> {
+  const response = await fetch(`${API_BASE}/api/ollama/models`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ api_key: apiKey || null }),
+  });
+
+  if (!response.ok) {
+    throw new Error("Failed to fetch Ollama models");
+  }
+
+  return response.json();
 }

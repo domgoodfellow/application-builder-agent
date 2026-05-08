@@ -1,68 +1,154 @@
-"""AI Agent for handling chat and tool calls"""
+"""AI Agent for streaming builder responses and tool activity."""
 import json
 import re
-from typing import AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Optional
 
 import httpx
 
 from .config import Settings
 from .file_tools import FileTools
+from .models import AgentStreamRequest
+from .ollama import build_ollama_api_url, get_ollama_base_url_and_headers
+
+
+TOOL_CALL_PATTERN = re.compile(
+    r"\[TOOL:\s*(\w+)\]\s*(\{.*?\})(?=\s*(?:\n|$))",
+    re.DOTALL,
+)
+CODE_BLOCK_PATTERN = re.compile(r"```(?P<language>[^\n`]*)\n(?P<code>.*?)```", re.DOTALL)
+STREAM_TAIL_GUARD = 240
 
 
 class Agent:
-    """Agent that interacts with Ollama and manages tool calls"""
-    
+    """Agent that interacts with Ollama and executes file tools."""
+
     def __init__(self, project_id: str, settings: Settings):
         self.project_id = project_id
         self.settings = settings
-    
-    def _get_ollama_url_and_headers(
-        self, provider: Optional[str] = None, api_key: Optional[str] = None
-    ) -> tuple[str, dict]:
-        """Get the correct Ollama URL and headers based on provider"""
-        provider = provider or self.settings.OLLAMA_PROVIDER
-        api_key = api_key or self.settings.OLLAMA_API_KEY
-        
-        headers = {"Content-Type": "application/json"}
-        
-        if provider == "cloud":
-            if not api_key:
-                raise ValueError("API key required for Ollama Cloud")
-            url = self.settings.OLLAMA_CLOUD_API_URL
-            headers["Authorization"] = f"Bearer {api_key}"
-        else:
-            url = self.settings.OLLAMA_BASE_URL
-        
-        return url, headers
-    
-    async def chat_stream(
+
+    def _build_system_prompt(
+        self, file_tools: Optional[FileTools], mode: str
+    ) -> str:
+        prompt = f"""You are an AI assistant for a local app builder workspace.
+
+The current agent mode is "{mode}".
+Help the user build or improve React and Next.js projects inside the current sandbox.
+
+You have access to file management tools. If you need a tool, emit it at the end of your response using this exact format on its own line:
+- [TOOL: list_files] {{"path": "."}}
+- [TOOL: read_file] {{"path": "src/app/page.tsx"}}
+- [TOOL: write_file] {{"path": "src/app/page.tsx", "content": "..."}}
+- [TOOL: patch_file] {{"path": "src/app/page.tsx", "old_text": "...", "new_text": "..."}}
+
+Rules:
+- Keep the user-facing explanation clear and concise.
+- Put tool calls after the explanation, not inside the explanation.
+- Use fenced code blocks when sharing code.
+- Never reference files outside the current project sandbox."""
+
+        if file_tools:
+            prompt += "\n\nAvailable tools:\n"
+            for tool in file_tools.get_tool_definitions():
+                prompt += f"- {tool['name']}: {tool['description']}\n"
+
+        return prompt
+
+    def _build_prompt(self, request: AgentStreamRequest) -> str:
+        parts = [f"Project ID: {self.project_id}"]
+
+        if request.selected_file:
+            parts.append(f"Selected file: {request.selected_file}")
+
+        parts.append(f"User request:\n{request.message}")
+        return "\n\n".join(parts)
+
+    def _strip_tool_markup(self, text: str) -> str:
+        return TOOL_CALL_PATTERN.sub("", text).strip()
+
+    def _extract_tool_calls(self, text: str) -> list[tuple[str, dict[str, Any]]]:
+        tool_calls: list[tuple[str, dict[str, Any]]] = []
+
+        for tool_name, args_str in TOOL_CALL_PATTERN.findall(text):
+            try:
+                args = json.loads(args_str)
+            except json.JSONDecodeError:
+                continue
+
+            if isinstance(args, dict):
+                tool_calls.append((tool_name, args))
+
+        return tool_calls
+
+    def _extract_code_blocks(self, text: str) -> list[tuple[str, str]]:
+        blocks: list[tuple[str, str]] = []
+
+        for match in CODE_BLOCK_PATTERN.finditer(text):
+            language = match.group("language").strip() or "text"
+            code = match.group("code").strip()
+            if code:
+                blocks.append((language, code))
+
+        return blocks
+
+    async def _execute_tool(
+        self, tool_name: str, args: dict[str, Any], file_tools: FileTools
+    ) -> str:
+        if tool_name == "list_files":
+            files = await file_tools.list_files(str(args.get("path", ".")))
+            return json.dumps([file.model_dump() for file in files], indent=2)
+
+        if tool_name == "read_file":
+            path = args.get("path")
+            if not path:
+                raise ValueError("Missing 'path' argument")
+            return await file_tools.read_file(str(path))
+
+        if tool_name == "write_file":
+            path = args.get("path")
+            content = args.get("content")
+            if not path or content is None:
+                raise ValueError("Missing 'path' or 'content' argument")
+            await file_tools.write_file(str(path), str(content))
+            return f"File {path} written successfully."
+
+        if tool_name == "patch_file":
+            path = args.get("path")
+            old_text = args.get("old_text")
+            new_text = args.get("new_text")
+            if not all([path, old_text, new_text]):
+                raise ValueError("Missing required patch arguments")
+            await file_tools.patch_file(str(path), str(old_text), str(new_text))
+            return f"File {path} patched successfully."
+
+        raise ValueError(f"Unknown tool: {tool_name}")
+
+    async def stream_events(
         self,
-        message: str,
-        model: Optional[str] = None,
+        request: AgentStreamRequest,
         file_tools: Optional[FileTools] = None,
-        temperature: float = 0.7,
-        provider: Optional[str] = None,
-        api_key: Optional[str] = None,
-    ) -> AsyncGenerator[dict, None]:
-        """Stream chat response from Ollama with tool support"""
-        if model is None:
-            model = self.settings.OLLAMA_DEFAULT_MODEL
-        
-        # Get correct URL and headers
-        url, headers = self._get_ollama_url_and_headers(provider, api_key)
-        
-        # Build system prompt with available tools
-        system_prompt = self._build_system_prompt(file_tools)
-        
-        # Format the message with context
-        formatted_message = f"{message}"
-        
-        # Call Ollama streaming API
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        model = request.model or self.settings.OLLAMA_DEFAULT_MODEL
+        temperature = request.temperature or self.settings.AGENT_TEMPERATURE
+        base_url, headers = get_ollama_base_url_and_headers(
+            self.settings, request.provider, request.api_key
+        )
+
+        yield {
+            "type": "reasoning_delta",
+            "text": "Received request. Preparing project context.\n",
+        }
+
+        system_prompt = self._build_system_prompt(file_tools, request.mode)
+        formatted_message = self._build_prompt(request)
+
+        raw_output = ""
+        emitted_length = 0
+
         async with httpx.AsyncClient(timeout=None) as client:
             try:
                 async with client.stream(
                     "POST",
-                    f"{url}/api/generate",
+                    build_ollama_api_url(base_url, "/api/generate"),
                     json={
                         "model": model,
                         "prompt": formatted_message,
@@ -73,256 +159,81 @@ class Agent:
                     headers=headers,
                 ) as response:
                     response.raise_for_status()
-                    
-                    buffer = ""
+
                     async for line in response.aiter_lines():
-                        if line:
-                            try:
-                                data = json.loads(line)
-                                content = data.get("response", "")
-                                
-                                if content:
-                                    buffer += content
-                                    yield {"content": content, "type": "text"}
-                                
-                                # Check if response is complete
-                                if data.get("done", False):
-                                    # Try to extract and execute tool calls
-                                    if file_tools:
-                                        tool_results = await self._process_tool_calls(
-                                            buffer, file_tools
-                                        )
-                                        if tool_results:
-                                            yield tool_results
-                            except json.JSONDecodeError:
-                                pass
-            except httpx.RequestError as e:
+                        if not line:
+                            continue
+
+                        try:
+                            data = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+
+                        content = data.get("response", "")
+                        if content:
+                            raw_output += content
+                            cleaned = self._strip_tool_markup(raw_output)
+                            safe_visible = (
+                                cleaned[:-STREAM_TAIL_GUARD]
+                                if len(cleaned) > STREAM_TAIL_GUARD
+                                else ""
+                            )
+                            if len(safe_visible) > emitted_length:
+                                delta = safe_visible[emitted_length:]
+                                emitted_length = len(safe_visible)
+                                yield {"type": "assistant_delta", "text": delta}
+
+                    cleaned = self._strip_tool_markup(raw_output)
+                    if len(cleaned) > emitted_length:
+                        yield {
+                            "type": "assistant_delta",
+                            "text": cleaned[emitted_length:],
+                        }
+
+            except httpx.RequestError as error:
                 yield {
                     "type": "error",
-                    "error": f"Failed to connect to Ollama: {str(e)}",
+                    "message": f"Failed to connect to Ollama: {error}",
                 }
-            except Exception as e:
-                yield {"type": "error", "error": str(e)}
-    
-    def _build_system_prompt(self, file_tools: Optional[FileTools]) -> str:
-        """Build system prompt with tool instructions"""
-        prompt = """You are an AI assistant for an app builder. You help users create React/Next.js applications.
+                return
+            except Exception as error:
+                yield {"type": "error", "message": str(error)}
+                return
 
-You have access to file management tools to read and modify project files.
-
-When you need to perform file operations, format them clearly:
-- To list files: [TOOL: list_files] {"path": "."}
-- To read files: [TOOL: read_file] {"path": "src/page.tsx"}
-- To write files: [TOOL: write_file] {"path": "src/page.tsx", "content": "..."}
-- To patch files: [TOOL: patch_file] {"path": "src/page.tsx", "old_text": "...", "new_text": "..."}
-
-You can generate React components using Tailwind CSS. Keep responses clear and helpful.
-Always validate that file paths are correct before suggesting operations."""
-        
         if file_tools:
-            tools = file_tools.get_tool_definitions()
-            prompt += "\n\nAvailable tools:\n"
-            for tool in tools:
-                prompt += f"- {tool['name']}: {tool['description']}\n"
-        
-        return prompt
-    
-    async def _process_tool_calls(
-        self, response_text: str, file_tools: FileTools
-    ) -> Optional[dict]:
-        """Extract and process tool calls from response"""
-        tool_calls = self._extract_tool_calls(response_text)
-        
-        if not tool_calls:
-            return None
-        
-        results = []
-        for tool_name, tool_args in tool_calls:
-            try:
-                result = await self._execute_tool(tool_name, tool_args, file_tools)
-                results.append({
-                    "tool": tool_name,
-                    "status": "success",
-                    "result": result,
-                })
-            except Exception as e:
-                results.append({
-                    "tool": tool_name,
-                    "status": "error",
-                    "error": str(e),
-                })
-        
-        if results:
-            return {"type": "tools", "calls": results}
-        return None
-    
-    def _extract_tool_calls(self, text: str) -> list:
-        """Extract tool calls from response text"""
-        tool_calls = []
-        
-        # Look for [TOOL: name] {...} pattern
-        pattern = r"\[TOOL:\s*(\w+)\]\s*(\{[^}]+\})"
-        matches = re.findall(pattern, text)
-        
-        for tool_name, args_str in matches:
-            try:
-                args = json.loads(args_str)
-                tool_calls.append((tool_name, args))
-            except json.JSONDecodeError:
-                pass
-        
-        return tool_calls
-    
-    async def _execute_tool(
-        self, tool_name: str, args: dict, file_tools: FileTools
-    ) -> str:
-        """Execute a tool call"""
-        try:
-            if tool_name == "list_files":
-                files = await file_tools.list_files(args.get("path", "."))
-                return json.dumps(
-                    [f.model_dump() for f in files],
-                    indent=2
-                )
-            
-            elif tool_name == "read_file":
-                path = args.get("path")
-                if not path:
-                    raise ValueError("Missing 'path' argument")
-                content = await file_tools.read_file(path)
-                return content
-            
-            elif tool_name == "write_file":
-                path = args.get("path")
-                content = args.get("content")
-                if not path or content is None:
-                    raise ValueError("Missing 'path' or 'content' argument")
-                await file_tools.write_file(path, content)
-                return f"File {path} written successfully"
-            
-            elif tool_name == "patch_file":
-                path = args.get("path")
-                old_text = args.get("old_text")
-                new_text = args.get("new_text")
-                if not all([path, old_text, new_text]):
-                    raise ValueError("Missing required arguments")
-                await file_tools.patch_file(path, old_text, new_text)
-                return f"File {path} patched successfully"
-            
-            else:
-                raise ValueError(f"Unknown tool: {tool_name}")
-        
-        except Exception as e:
-            raise ValueError(f"Tool execution failed: {str(e)}")
+            tool_calls = self._extract_tool_calls(raw_output)
+            if tool_calls:
+                yield {
+                    "type": "reasoning_delta",
+                    "text": "Executing requested file tools.\n",
+                }
 
-    
-    def _build_system_prompt(self, file_tools: Optional[FileTools]) -> str:
-        """Build system prompt with tool instructions"""
-        prompt = """You are an AI assistant for an app builder. You help users create React/Next.js applications.
+            for tool_name, tool_args in tool_calls:
+                yield {
+                    "type": "tool_call",
+                    "name": tool_name,
+                    "arguments": tool_args,
+                }
 
-You have access to file management tools to read and modify project files.
+                try:
+                    result = await self._execute_tool(tool_name, tool_args, file_tools)
+                    yield {
+                        "type": "tool_result",
+                        "name": tool_name,
+                        "result": result,
+                    }
+                except Exception as error:
+                    yield {
+                        "type": "tool_result",
+                        "name": tool_name,
+                        "result": f"Tool execution failed: {error}",
+                    }
 
-When you need to perform file operations, format them clearly:
-- To list files: [TOOL: list_files] {"path": "."}
-- To read files: [TOOL: read_file] {"path": "src/page.tsx"}
-- To write files: [TOOL: write_file] {"path": "src/page.tsx", "content": "..."}
-- To patch files: [TOOL: patch_file] {"path": "src/page.tsx", "old_text": "...", "new_text": "..."}
+        for language, code in self._extract_code_blocks(raw_output):
+            yield {
+                "type": "code_block",
+                "language": language,
+                "code": code,
+            }
 
-You can generate React components using Tailwind CSS. Keep responses clear and helpful.
-Always validate that file paths are correct before suggesting operations."""
-        
-        if file_tools:
-            tools = file_tools.get_tool_definitions()
-            prompt += "\n\nAvailable tools:\n"
-            for tool in tools:
-                prompt += f"- {tool['name']}: {tool['description']}\n"
-        
-        return prompt
-    
-    async def _process_tool_calls(
-        self, response_text: str, file_tools: FileTools
-    ) -> Optional[dict]:
-        """Extract and process tool calls from response"""
-        tool_calls = self._extract_tool_calls(response_text)
-        
-        if not tool_calls:
-            return None
-        
-        results = []
-        for tool_name, tool_args in tool_calls:
-            try:
-                result = await self._execute_tool(tool_name, tool_args, file_tools)
-                results.append({
-                    "tool": tool_name,
-                    "status": "success",
-                    "result": result,
-                })
-            except Exception as e:
-                results.append({
-                    "tool": tool_name,
-                    "status": "error",
-                    "error": str(e),
-                })
-        
-        if results:
-            return {"type": "tools", "calls": results}
-        return None
-    
-    def _extract_tool_calls(self, text: str) -> list:
-        """Extract tool calls from response text"""
-        tool_calls = []
-        
-        # Look for [TOOL: name] {...} pattern
-        pattern = r"\[TOOL:\s*(\w+)\]\s*(\{[^}]+\})"
-        matches = re.findall(pattern, text)
-        
-        for tool_name, args_str in matches:
-            try:
-                args = json.loads(args_str)
-                tool_calls.append((tool_name, args))
-            except json.JSONDecodeError:
-                pass
-        
-        return tool_calls
-    
-    async def _execute_tool(
-        self, tool_name: str, args: dict, file_tools: FileTools
-    ) -> str:
-        """Execute a tool call"""
-        try:
-            if tool_name == "list_files":
-                files = await file_tools.list_files(args.get("path", "."))
-                return json.dumps(
-                    [f.model_dump() for f in files],
-                    indent=2
-                )
-            
-            elif tool_name == "read_file":
-                path = args.get("path")
-                if not path:
-                    raise ValueError("Missing 'path' argument")
-                content = await file_tools.read_file(path)
-                return content
-            
-            elif tool_name == "write_file":
-                path = args.get("path")
-                content = args.get("content")
-                if not path or content is None:
-                    raise ValueError("Missing 'path' or 'content' argument")
-                await file_tools.write_file(path, content)
-                return f"File {path} written successfully"
-            
-            elif tool_name == "patch_file":
-                path = args.get("path")
-                old_text = args.get("old_text")
-                new_text = args.get("new_text")
-                if not all([path, old_text, new_text]):
-                    raise ValueError("Missing required arguments")
-                await file_tools.patch_file(path, old_text, new_text)
-                return f"File {path} patched successfully"
-            
-            else:
-                raise ValueError(f"Unknown tool: {tool_name}")
-        
-        except Exception as e:
-            raise ValueError(f"Tool execution failed: {str(e)}")
+        yield {"type": "done", "message": "Agent finished."}

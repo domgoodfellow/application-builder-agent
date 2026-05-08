@@ -1,38 +1,43 @@
-"""Main FastAPI application for AI App Builder"""
+"""Main FastAPI application for AI App Builder."""
 import asyncio
 import json
-import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
-from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, WebSocket
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
-import httpx
 import aiofiles
+import httpx
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
 
-from .config import Settings
-from .models import Project, FileOperation, ChatMessage
-from .file_tools import FileTools
 from .agent import Agent
+from .config import Settings
 from .export import create_project_zip
+from .file_tools import FileTools
+from .models import (
+    AgentStreamRequest,
+    FileOperation,
+    OllamaModelCatalogRequest,
+    OllamaModelCatalogResponse,
+    OllamaProviderCatalog,
+    PatchFileRequest,
+    PathRequest,
+    Project,
+)
+from .ollama import list_models
 
 settings = Settings()
 
 
-# Application lifespan
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
     print("Starting AI App Builder Backend")
     yield
-    # Shutdown
     print("Shutting down AI App Builder Backend")
 
 
-# Initialize FastAPI app
 app = FastAPI(
     title="AI App Builder",
     description="Local AI-powered app builder with project file management",
@@ -40,7 +45,6 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Add CORS middleware
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -50,7 +54,6 @@ app.add_middleware(
 )
 
 
-# Request/Response Models
 class CreateProjectRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     description: Optional[str] = None
@@ -69,28 +72,51 @@ class ChatRequest(BaseModel):
     project_id: str
     model: Optional[str] = "mistral"
     temperature: Optional[float] = 0.7
-    provider: Optional[str] = None  # "local" or "cloud"
+    provider: Optional[str] = None
     api_key: Optional[str] = None
 
 
-class ToolCall(BaseModel):
-    tool: str
-    args: dict
+def _format_model_catalog_error(provider: str, error: Exception) -> str:
+    if isinstance(error, ValueError):
+        return str(error)
+
+    if isinstance(error, httpx.HTTPStatusError):
+        return (
+            f"{provider.title()} Ollama request failed with "
+            f"HTTP {error.response.status_code}."
+        )
+
+    if isinstance(error, httpx.RequestError):
+        if provider == "local":
+            return f"Unable to reach local Ollama at {settings.OLLAMA_BASE_URL}."
+        return "Unable to reach Ollama Cloud."
+
+    return str(error)
 
 
-# Project Management
+async def _load_provider_catalog(
+    provider: str, api_key: Optional[str]
+) -> OllamaProviderCatalog:
+    try:
+        models = await list_models(settings, provider=provider, api_key=api_key)
+        return OllamaProviderCatalog(available=True, models=models)
+    except Exception as error:
+        return OllamaProviderCatalog(
+            available=False,
+            error=_format_model_catalog_error(provider, error),
+        )
+
+
 @app.post("/api/projects", response_model=ProjectResponse)
 async def create_project(req: CreateProjectRequest):
-    """Create a new project"""
     project = Project(name=req.name, description=req.description)
     project_path = Path(settings.PROJECTS_DIR) / project.id
     project_path.mkdir(parents=True, exist_ok=True)
-    
-    # Create project metadata file
+
     metadata_file = project_path / "project.json"
-    async with aiofiles.open(metadata_file, "w") as f:
-        await f.write(project.model_dump_json())
-    
+    async with aiofiles.open(metadata_file, "w") as handle:
+        await handle.write(project.model_dump_json())
+
     return ProjectResponse(
         id=project.id,
         name=project.name,
@@ -102,42 +128,42 @@ async def create_project(req: CreateProjectRequest):
 
 @app.get("/api/projects")
 async def list_projects():
-    """List all projects"""
     projects_dir = Path(settings.PROJECTS_DIR)
     projects_dir.mkdir(parents=True, exist_ok=True)
-    
+
     projects = []
     for project_dir in projects_dir.iterdir():
         if project_dir.is_dir():
             metadata_file = project_dir / "project.json"
             if metadata_file.exists():
-                async with aiofiles.open(metadata_file, "r") as f:
-                    content = await f.read()
+                async with aiofiles.open(metadata_file, "r") as handle:
+                    content = await handle.read()
                     project_data = json.loads(content)
-                    projects.append(ProjectResponse(
-                        id=project_data["id"],
-                        name=project_data["name"],
-                        description=project_data.get("description"),
-                        path=str(project_dir),
-                        created_at=project_data["created_at"],
-                    ))
-    
+                    projects.append(
+                        ProjectResponse(
+                            id=project_data["id"],
+                            name=project_data["name"],
+                            description=project_data.get("description"),
+                            path=str(project_dir),
+                            created_at=project_data["created_at"],
+                        )
+                    )
+
     return {"projects": projects}
 
 
 @app.get("/api/projects/{project_id}")
 async def get_project(project_id: str):
-    """Get project details"""
     project_path = Path(settings.PROJECTS_DIR) / project_id
     metadata_file = project_path / "project.json"
-    
+
     if not metadata_file.exists():
         raise HTTPException(status_code=404, detail="Project not found")
-    
-    async with aiofiles.open(metadata_file, "r") as f:
-        content = await f.read()
+
+    async with aiofiles.open(metadata_file, "r") as handle:
+        content = await handle.read()
         project_data = json.loads(content)
-    
+
     return ProjectResponse(
         id=project_data["id"],
         name=project_data["name"],
@@ -147,134 +173,112 @@ async def get_project(project_id: str):
     )
 
 
-# File Management Tools
 @app.post("/api/projects/{project_id}/files/list")
-async def list_files(project_id: str, path: str = "."):
-    """List files in project directory"""
+async def list_files(project_id: str, request: PathRequest):
     file_tools = FileTools(project_id, settings.PROJECTS_DIR)
     try:
-        files = await file_tools.list_files(path)
+        files = await file_tools.list_files(request.path)
         return {"files": files}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
 
 
 @app.post("/api/projects/{project_id}/files/read")
-async def read_file(project_id: str, path: str):
-    """Read a file from the project"""
+async def read_file(project_id: str, request: PathRequest):
     file_tools = FileTools(project_id, settings.PROJECTS_DIR)
     try:
-        content = await file_tools.read_file(path)
-        return {"content": content, "path": path}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        content = await file_tools.read_file(request.path)
+        return {"content": content, "path": request.path}
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="File not found")
 
 
 @app.post("/api/projects/{project_id}/files/write")
 async def write_file(project_id: str, request: FileOperation):
-    """Write a file to the project"""
     file_tools = FileTools(project_id, settings.PROJECTS_DIR)
     try:
         await file_tools.write_file(request.path, request.content)
         return {"success": True, "path": request.path}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
 
 
 @app.post("/api/projects/{project_id}/files/patch")
-async def patch_file(project_id: str, request: dict):
-    """Patch (modify) a file in the project"""
+async def patch_file(project_id: str, request: PatchFileRequest):
     file_tools = FileTools(project_id, settings.PROJECTS_DIR)
-    path = request.get("path")
-    old_text = request.get("old_text")
-    new_text = request.get("new_text")
-    
-    if not all([path, old_text, new_text]):
-        raise HTTPException(status_code=400, detail="Missing required fields")
-    
     try:
-        await file_tools.patch_file(path, old_text, new_text)
-        return {"success": True, "path": path}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        await file_tools.patch_file(request.path, request.old_text, request.new_text)
+        return {"success": True, "path": request.path}
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="File not found")
 
 
-# Chat with Agent
-@app.websocket("/ws/chat/{project_id}")
-async def websocket_chat(websocket: WebSocket, project_id: str):
-    """WebSocket endpoint for streaming chat with the agent"""
-    await websocket.accept()
-    
-    agent = Agent(project_id, settings)
-    file_tools = FileTools(project_id, settings.PROJECTS_DIR)
-    
-    try:
-        while True:
-            data = await websocket.receive_json()
-            message = data.get("message", "")
-            model = data.get("model", "mistral")
-            provider = data.get("provider")
-            api_key = data.get("api_key")
-            temperature = data.get("temperature", 0.7)
-            
-            if not message:
-                await websocket.send_json({"error": "Empty message"})
-                continue
-            
-            try:
-                # Stream chat response
-                async for chunk in agent.chat_stream(
-                    message,
-                    model=model,
-                    file_tools=file_tools,
-                    temperature=temperature,
-                    provider=provider,
-                    api_key=api_key,
-                ):
-                    await websocket.send_json(chunk)
-            except Exception as e:
-                await websocket.send_json({"error": str(e)})
-    except Exception as e:
-        print(f"WebSocket error: {e}")
+@app.post("/agent/stream")
+async def stream_agent(request: AgentStreamRequest):
+    agent = Agent(request.project_id, settings)
+    file_tools = FileTools(request.project_id, settings.PROJECTS_DIR)
+
+    async def event_stream():
+        async for event in agent.stream_events(request, file_tools=file_tools):
+            yield json.dumps(event, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.post("/api/ollama/models", response_model=OllamaModelCatalogResponse)
+async def ollama_model_catalog(request: OllamaModelCatalogRequest):
+    local_catalog, cloud_catalog = await asyncio.gather(
+        _load_provider_catalog("local", request.api_key),
+        _load_provider_catalog("cloud", request.api_key),
+    )
+
+    return OllamaModelCatalogResponse(
+        local=local_catalog,
+        cloud=cloud_catalog,
+    )
 
 
 @app.post("/api/chat")
 async def chat_endpoint(request: ChatRequest):
-    """REST endpoint for chat (non-streaming)"""
+    stream_request = AgentStreamRequest(
+        project_id=request.project_id,
+        message=request.message,
+        model=request.model,
+        temperature=request.temperature,
+        provider=request.provider,
+        api_key=request.api_key,
+    )
     agent = Agent(request.project_id, settings)
     file_tools = FileTools(request.project_id, settings.PROJECTS_DIR)
-    
+
     try:
         response_text = ""
-        async for chunk in agent.chat_stream(
-            request.message,
-            model=request.model,
-            file_tools=file_tools,
-            temperature=request.temperature or 0.7,
-            provider=request.provider,
-            api_key=request.api_key,
-        ):
-            if "content" in chunk:
-                response_text += chunk["content"]
-        
+        async for event in agent.stream_events(stream_request, file_tools=file_tools):
+            if event.get("type") == "assistant_delta":
+                response_text += event.get("text", "")
         return {"response": response_text}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error))
 
 
-# Export
 @app.get("/api/projects/{project_id}/export")
 async def export_project(project_id: str):
-    """Export project as ZIP file"""
     project_path = Path(settings.PROJECTS_DIR) / project_id
-    
+
     if not project_path.exists():
         raise HTTPException(status_code=404, detail="Project not found")
-    
+
     try:
         zip_buffer = await create_project_zip(str(project_path))
         return FileResponse(
@@ -282,20 +286,18 @@ async def export_project(project_id: str):
             filename=f"{project_id}.zip",
             media_type="application/zip",
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error))
 
 
-# Health check
 @app.get("/health")
 async def health():
-    """Health check endpoint"""
     return {"status": "ok"}
 
 
 if __name__ == "__main__":
     import uvicorn
-    
+
     uvicorn.run(
         app,
         host=settings.HOST,
